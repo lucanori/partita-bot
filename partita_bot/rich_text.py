@@ -145,28 +145,92 @@ def _build_entity_forest(text: str, entities: list[Any]) -> list[_RichNode]:
     return forest
 
 
-def _emit_rich_html(text: str, nodes: list[_RichNode], start: int, end: int) -> str:
+def _escape_text_fragment(
+    text: str, start: int, end: int, suppressed: frozenset[int]
+) -> str:
+    pieces: list[str] = []
+    index = start
+    while index < end:
+        if text[index] == "\n":
+            if index not in suppressed:
+                pieces.append("<br>")
+            index += 1
+            continue
+        next_break = text.find("\n", index, end)
+        if next_break == -1:
+            next_break = end
+        pieces.append(html.escape(text[index:next_break]))
+        index = next_break
+    return "".join(pieces)
+
+
+def _blockquote_boundaries(forest: list[_RichNode]) -> list[int]:
+    boundaries: list[int] = []
+    for node in forest:
+        if node.entity.type == MessageEntity.BLOCKQUOTE:
+            boundaries.extend((node.start, node.end))
+    return boundaries
+
+
+def _suppressed_line_breaks(
+    text: str, boundaries: list[int]
+) -> frozenset[int]:
+    suppressed: set[int] = set()
+    if not boundaries:
+        return frozenset(suppressed)
+    boundary_index = 0
+    index = 0
+    while index < len(text):
+        if text[index] != "\n":
+            index += 1
+            continue
+        run_start = index
+        while index < len(text) and text[index] == "\n":
+            index += 1
+        run_end = index
+        if run_start == 0 or run_end == len(text):
+            continue
+        while boundary_index < len(boundaries) and boundaries[boundary_index] < run_start:
+            boundary_index += 1
+        if boundary_index == len(boundaries):
+            break
+        boundary = boundaries[boundary_index]
+        if boundary <= run_end:
+            suppressed.add(boundary - 1 if boundary > run_start else boundary)
+    return frozenset(suppressed)
+
+
+def _emit_rich_html(
+    text: str,
+    nodes: list[_RichNode],
+    start: int,
+    end: int,
+    suppressed: frozenset[int],
+) -> str:
     pieces: list[str] = []
     cursor = start
     for node in nodes:
-        pieces.append(html.escape(text[cursor : node.start]))
+        pieces.append(_escape_text_fragment(text, cursor, node.start, suppressed))
         pieces.append(_entity_opening_tag(node.entity, node.url))
-        pieces.append(_emit_rich_html(text, node.children, node.start, node.end))
+        pieces.append(
+            _emit_rich_html(text, node.children, node.start, node.end, suppressed)
+        )
         pieces.append(_entity_closing_tag(node.entity))
         cursor = node.end
-    pieces.append(html.escape(text[cursor:end]))
+    pieces.append(_escape_text_fragment(text, cursor, end, suppressed))
     return "".join(pieces)
 
 
 def build_rich_html(text: str, entities: list[MessageEntity] | None) -> str:
     if not entities:
-        return html.escape(text)
+        return _escape_text_fragment(text, 0, len(text), frozenset())
     try:
         forest = _build_entity_forest(text, entities)
     except Exception as exc:
         logger.warning("Rich HTML serialization fell back to plain text: %s", exc)
-        return html.escape(text)
-    return _emit_rich_html(text, forest, 0, len(text))
+        return _escape_text_fragment(text, 0, len(text), frozenset())
+    suppressed = _suppressed_line_breaks(text, _blockquote_boundaries(forest))
+    return _emit_rich_html(text, forest, 0, len(text), suppressed)
 
 
 @dataclass(slots=True)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +10,8 @@ from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError, Tim
 
 import partita_bot.custom_bot as custom_bot
 from partita_bot.custom_bot import DeliveryResult
+from partita_bot.event_fetcher import EventFetcher
+from partita_bot.storage import Database
 
 
 class DummyTelegramBot:
@@ -214,6 +216,16 @@ class TestShortMessagePath:
             {"entities": entities, "link_preview_options": {"is_disabled": True}}
         ]
 
+    def test_newline_and_entities_use_send_message_unchanged(self, monkeypatch):
+        bot = _make_bot(monkeypatch)
+        text = "bold title\n📍 Place\nplain tail"
+        entities = [MessageEntity("bold", 0, 10)]
+        result = bot.send_message_sync(chat_id=1, text=text, entities=entities)
+        assert result.ok
+        assert bot.bot.sent == [(1, text)]
+        assert bot.bot.send_kwargs == [{"entities": entities}]
+        assert bot.bot.rich_calls == []
+
     def test_bad_request_is_permanent(self, monkeypatch):
         bot = _make_bot(monkeypatch)
         bot.bot.message_error = BadRequest("can not parse entities")
@@ -374,3 +386,99 @@ class TestLongRichMessagePath:
         result = bot.send_message_sync(chat_id=7, text="x" * 5000)
         assert result.is_retryable
         assert result.error is not None
+
+
+class TestLongRecapRichLayout:
+    def test_long_recap_uses_one_rich_message_with_structural_breaks_and_full_links(
+        self, monkeypatch
+    ):
+        def event(title, location, detail, source):
+            return {
+                "title": title,
+                "time": "21:00",
+                "location": location,
+                "type": "Concerto",
+                "details": detail * 50 + "\nSeconda riga " + "é" * 600,
+                "event_date": "2026-11-30",
+                "source_url": source,
+            }
+
+        events = [
+            event(
+                "🎶 Festa Café Sérgio – Parma Città",
+                "Teatro Regio, Parma",
+                "Dettaglio café 🎶 & <special> ",
+                "https://example.com/fonte?edizione=2026&canale=web",
+            ),
+            event(
+                "📚 Mostra Città Città",
+                "Caffè della Pace, Parma",
+                "Dettaglio mostra èè ",
+                "",
+            ),
+            event(
+                "🌟 Notte Città",
+                "Piazza Grande, Parma",
+                "Dettaglio notte ",
+                "https://example.org/eventi/secondo",
+            ),
+        ]
+        with Database(database_url="sqlite:///:memory:") as database:
+            msg = EventFetcher(database)._format_event_message(
+                "Parma", date(2026, 11, 30), events
+            )
+        bot = _make_bot(monkeypatch)
+        result = bot.send_message_sync(
+            chat_id=123,
+            text=msg.text,
+            entities=msg.entities,
+            link_preview_options=msg.link_preview_options,
+        )
+        assert len(msg.text) > custom_bot.MAX_SEND_TEXT_LENGTH
+        assert result.ok
+        assert len(bot.bot.rich_calls) == 1
+        assert bot.bot.rich_calls[0]["endpoint"] == "sendRichMessage"
+        assert bot.bot.sent == []
+        payload = bot.bot.rich_calls[0]["api_kwargs"]["rich_message"]["html"]
+        assert payload.startswith("<b>📣 30/11/2026 a Parma ci sono 3 eventi rilevanti:</b>")
+        assert (
+            '<a href="https://example.com/fonte?edizione=2026&amp;canale=web">'
+            "🔗 Vai alla fonte</a>"
+        ) in payload
+        assert '<a href="https://example.org/eventi/secondo">🔗 Vai alla fonte</a>' in payload
+        assert payload.count("<a href=") == 2
+        assert payload.count("🔗 Vai alla fonte") == 2
+        assert "example.com/fonte?edizione=2026&canale=web" not in payload
+        assert "&lt;special&gt;" in payload
+        assert "<special>" not in payload
+        fragments = [
+            "30/11/2026 a Parma ci sono 3 eventi rilevanti:",
+            "Festa Café Sérgio",
+            "Teatro Regio, Parma",
+            "Dettaglio café",
+            "🔗 Vai alla fonte",
+            "Mostra Città Città",
+            "Caffè della Pace, Parma",
+            "Dettaglio mostra",
+            "Notte Città",
+            "Piazza Grande, Parma",
+            "Dettaglio notte",
+        ]
+        positions = [payload.find(fragment) for fragment in fragments]
+        assert all(position >= 0 for position in positions)
+        assert positions == sorted(positions)
+        assert payload.find("🔗 Vai alla fonte", positions[-1]) > positions[-1]
+        assert payload.endswith("</a><br><br>")
+        assert "<br>" in payload
+        assert "\n" not in payload
+        assert payload.count("<blockquote>") == payload.count("</blockquote>") == 3
+        assert "<br></blockquote>" not in payload
+        assert "<br><blockquote>" not in payload
+        assert "</b><br><br><b>" in payload
+        assert "</b><br>📍" in payload
+        assert "Teatro Regio, Parma<blockquote>" in payload
+        assert "</blockquote><a href=" in payload
+        assert "</a><br><br><b>" in payload
+        assert "</blockquote><br><b>" in payload
+        quote = payload[payload.find("<blockquote>") : payload.find("</blockquote>")]
+        assert "<br>" in quote

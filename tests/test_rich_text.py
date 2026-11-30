@@ -305,6 +305,150 @@ class TestBuildRichHtml:
         assert url not in caplog.text
 
 
+class TestRichHtmlLineBreaks:
+    @staticmethod
+    def _built(actions):
+        builder = RichMessageBuilder()
+        for action in actions:
+            if action[0] == "plain":
+                builder.add(action[1])
+            elif action[0] == "link":
+                builder.add_link(action[1], action[2])
+            else:
+                getattr(builder, f"add_{action[0]}")(action[1])
+        msg = builder.build()
+        return build_rich_html(msg.text, msg.entities)
+
+    @pytest.mark.parametrize(
+        "text,entities,expected",
+        [
+            ("first line\nsecond line", None, "first line<br>second line"),
+            ("first\n\nsecond", None, "first<br><br>second"),
+            ("\nfirst\nlast\n", None, "<br>first<br>last<br>"),
+            (
+                "<b>literal</b> & [link](https://example.com)\nnext <line>",
+                None,
+                "&lt;b&gt;literal&lt;/b&gt; &amp; [link](https://example.com)"
+                "<br>next &lt;line&gt;",
+            ),
+            (
+                "alpha & <beta>\ngamma",
+                [MessageEntity("bold", 0, 5), MessageEntity("italic", 3, 5)],
+                "alpha &amp; &lt;beta&gt;<br>gamma",
+            ),
+            (
+                "Title\nLocation",
+                [MessageEntity("bold", 0, 5)],
+                "<b>Title</b><br>Location",
+            ),
+        ],
+    )
+    def test_plain_fallback_and_inline_boundaries(self, text, entities, expected):
+        assert build_rich_html(text, entities) == expected
+
+    @pytest.mark.parametrize(
+        "actions,expected",
+        [
+            (
+                (("bold", "bold line one\nbold line two"),),
+                "<b>bold line one<br>bold line two</b>",
+            ),
+            (
+                (("link", "click\n here", "https://example.com"),),
+                '<a href="https://example.com">click<br> here</a>',
+            ),
+            (
+                (("blockquote", "quoted detail\n"), ("plain", "plain tail")),
+                "<blockquote>quoted detail</blockquote>plain tail",
+            ),
+            (
+                (("blockquote", "quoted detail\n"),),
+                "<blockquote>quoted detail<br></blockquote>",
+            ),
+            (
+                (("blockquote", "quoted detail\n\n"), ("plain", "tail")),
+                "<blockquote>quoted detail<br></blockquote>tail",
+            ),
+            (
+                (("blockquote", "quoted detail\n\n"),),
+                "<blockquote>quoted detail<br><br></blockquote>",
+            ),
+            (
+                (("blockquote", "quote first\nquote second\n"), ("plain", "tail")),
+                "<blockquote>quote first<br>quote second</blockquote>tail",
+            ),
+            (
+                (("plain", "plain head\n"), ("blockquote", "quoted detail"), ("plain", "tail")),
+                "plain head<blockquote>quoted detail</blockquote>tail",
+            ),
+            (
+                (("plain", "plain head\n"), ("blockquote", "quoted detail\n")),
+                "plain head<blockquote>quoted detail<br></blockquote>",
+            ),
+            (
+                (("blockquote", "\nquoted detail"),),
+                "<blockquote><br>quoted detail</blockquote>",
+            ),
+            (
+                (("plain", "\n"), ("blockquote", "quoted detail")),
+                "<br><blockquote>quoted detail</blockquote>",
+            ),
+            (
+                (("blockquote", "quoted detail"), ("plain", "\n")),
+                "<blockquote>quoted detail</blockquote><br>",
+            ),
+            (
+                (("plain", "head"), ("blockquote", "\nquoted"), ("plain", "tail")),
+                "head<blockquote>quoted</blockquote>tail",
+            ),
+            (
+                (("plain", "head\n"), ("blockquote", "\nquoted"), ("plain", "tail")),
+                "head<blockquote><br>quoted</blockquote>tail",
+            ),
+            (
+                (("blockquote", "quoted detail\n"), ("plain", "\n"), ("bold", "Next Title")),
+                "<blockquote>quoted detail</blockquote><br><b>Next Title</b>",
+            ),
+            (
+                (("plain", "Place\n"), ("plain", "\n"), ("bold", "Next Title")),
+                "Place<br><br><b>Next Title</b>",
+            ),
+            (
+                (
+                    ("link", "Vai alla fonte", "https://example.com/a?x=1&y=2"),
+                    ("plain", "\n\n"),
+                    ("bold", "Next Title"),
+                ),
+                '<a href="https://example.com/a?x=1&amp;y=2">Vai alla fonte</a>'
+                "<br><br><b>Next Title</b>",
+            ),
+        ],
+    )
+    def test_builder_line_breaks(self, actions, expected):
+        assert self._built(actions) == expected
+
+    def test_child_ending_at_blockquote_end_uses_quote_boundary(self):
+        text = "quote bold\ntail"
+        entities = [MessageEntity("blockquote", 0, 11), MessageEntity("bold", 6, 5)]
+        assert build_rich_html(text, entities) == (
+            "<blockquote>quote <b>bold</b></blockquote>tail"
+        )
+
+    def test_child_starting_at_blockquote_start_uses_quote_boundary(self):
+        text = "head\nquoted"
+        entities = [MessageEntity("blockquote", 4, 7), MessageEntity("bold", 4, 7)]
+        assert build_rich_html(text, entities) == (
+            "head<blockquote><b>quoted</b></blockquote>"
+        )
+
+    def test_inline_entity_ending_at_blockquote_start_uses_quote_boundary(self):
+        text = "head\nquoted"
+        entities = [MessageEntity("bold", 0, 5), MessageEntity("blockquote", 5, 6)]
+        assert build_rich_html(text, entities) == (
+            "<b>head</b><blockquote>quoted</blockquote>"
+        )
+
+
 class TestRichMessageFromJson:
     def test_valid_json_with_entities(self):
         payload = json.dumps({
